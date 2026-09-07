@@ -9,29 +9,45 @@ converte direto pra `q8_0` (quantização 8-bit) num caminho 100% Python.
 
 ## Passo a passo
 
-Os passos 1-4 rodam dentro do container `finetune` (já tem `git` e Python);
-como o repo inteiro está montado em `/workspace`, o `.gguf` gerado aparece
-normalmente no host em `finetune/saida/gguf/`.
+Os dois passos rodam dentro do container `finetune` (já tem `git` e
+Python); como o repo inteiro está montado em `/workspace`, o `.gguf`
+gerado aparece normalmente no host em `finetune/saida/gguf/`.
 
 ```bash
-# 1. Clonar o llama.cpp dentro do container (só a lógica de conversão, sem compilar)
-docker compose run --rm finetune git clone --depth 1 https://github.com/ggml-org/llama.cpp
+# 1. Diretório de saída + clonar llama.cpp (se ainda não existir) + instalar
+#    as dependências do conversor + converter — tudo na MESMA chamada de
+#    container, por dois motivos:
+#    (a) cada `docker compose run --rm` é efêmero — um pip install numa chamada
+#        separada some antes da próxima, só o bind mount de /workspace persiste
+#        (por isso o clone é condicional: se você já rodou isso antes, o
+#        diretório llama.cpp/ persistiu no bind mount, e clonar de novo dá
+#        erro de "destination path already exists");
+#    (b) o container roda como root — criar o diretório no HOST (fora do
+#        container) esbarra em Permission denied, porque finetune/saida/ já
+#        pertence a root (criado pelas etapas anteriores do treino)
+docker compose run --rm finetune bash -c "
+    mkdir -p finetune/saida/gguf &&
+    ([ -d llama.cpp ] || git clone --depth 1 https://github.com/ggml-org/llama.cpp) &&
+    pip install -r llama.cpp/requirements/requirements-convert_hf_to_gguf.txt &&
+    python llama.cpp/convert_hf_to_gguf.py finetune/saida/modelo_mesclado \
+        --outtype q8_0 \
+        --outfile finetune/saida/gguf/qwen2.5-1.5b-notafiscal-q8_0.gguf
+"
 
-# 2. Instalar as dependências do conversor (dentro do container)
-docker compose run --rm finetune pip install -r llama.cpp/requirements/requirements-convert_hf_to_gguf.txt
-
-# 3. Converter o modelo fundido pra GGUF (q8_0 — sem compilar nada)
-docker compose run --rm finetune python llama.cpp/convert_hf_to_gguf.py finetune/saida/modelo_mesclado \
-    --outtype q8_0 \
-    --outfile finetune/saida/gguf/qwen2.5-1.5b-notafiscal-q8_0.gguf
-
-# 4. Criar o Modelfile do Ollama (no host, é só um arquivo de texto)
-cat > finetune/saida/gguf/Modelfile <<'EOF'
+# 2. Criar o Modelfile do Ollama — dentro do container também: finetune/saida/gguf/
+#    pertence a root (criado no passo 1), então escrever nele do host esbarra em
+#    Permission denied de novo, e "sudo cat > arquivo" NÃO resolve — o ">" é
+#    interpretado pelo shell atual, não pelo processo elevado pelo sudo
+docker compose run --rm finetune bash -c "cat > finetune/saida/gguf/Modelfile <<'EOF'
 FROM ./qwen2.5-1.5b-notafiscal-q8_0.gguf
 PARAMETER temperature 0
 EOF
+"
 
-# 5. Registrar o modelo no container do Ollama (slm-ollama)
+# 3. Registrar o modelo no container do Ollama (slm-ollama) — isso já roda no
+#    host normalmente: os arquivos ficam com permissão de leitura padrão (644)
+#    mesmo tendo sido criados como root, então docker cp só precisa ler, não
+#    escrever no diretório do finetune
 docker cp finetune/saida/gguf/qwen2.5-1.5b-notafiscal-q8_0.gguf slm-ollama:/tmp/
 docker cp finetune/saida/gguf/Modelfile slm-ollama:/tmp/
 docker exec slm-ollama ollama create nf-qwen2.5-1.5b -f /tmp/Modelfile
